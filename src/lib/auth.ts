@@ -134,8 +134,8 @@ export function clearAuth(notice: string | null = null) {
   authStore.set({ auth: null, notice })
 }
 
-/** pCloud ha rifiutato il token (scaduto o revocato). */
-export const expireAuth = () => clearAuth('La sessione pCloud è scaduta: accedi di nuovo.')
+/** pCloud ha rifiutato il token (scaduto o revocato). `why` dice quale chiamata, per capire il perché. */
+export const expireAuth = (why?: string) => clearAuth(`pCloud non accetta più l'accesso: accedi di nuovo.${why ? ` (${why})` : ''}`)
 
 /** Solo per la modalità finta di sviluppo: sessione in memoria (o nessuna), mai salvata. */
 export function setMemoryAuth(auth: Auth | null) {

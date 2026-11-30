@@ -78,11 +78,32 @@ export function setTransport(next: Transport) {
   transport = next
 }
 
+/**
+ * Il token funziona ancora? Una chiamata sola anche se più richieste falliscono insieme. Senza rete
+ * o con pCloud che non risponde si dà per buono: l'accesso si toglie solo se pCloud lo rifiuta.
+ */
+let checking: Promise<boolean> | null = null
+function tokenWorks(): Promise<boolean> {
+  checking ??= transport('userinfo', {}, 15_000)
+    .then(
+      () => true,
+      (error: unknown) => !(error instanceof PCloudError && AUTH_ERRORS.has(error.code)),
+    )
+    .finally(() => {
+      checking = null
+    })
+  return checking
+}
+
 export async function call<T>(method: string, params: Params = {}, timeoutMs = 30_000, upload?: Upload): Promise<T> {
   try {
     return (await transport(method, params, timeoutMs, upload)) as T
   } catch (error) {
-    if (error instanceof PCloudError && AUTH_ERRORS.has(error.code)) expireAuth()
+    // Un "accesso negato" su un metodo solo non vuol dire che l'accesso sia finito (pCloud lo dice
+    // anche per i metodi che a un'app non concede): si esce solo se lo rifiuta anche `userinfo`.
+    if (error instanceof PCloudError && AUTH_ERRORS.has(error.code) && authStore.get().auth && !(await tokenWorks())) {
+      expireAuth(`${method}: errore ${error.code}`)
+    }
     throw error
   }
 }
