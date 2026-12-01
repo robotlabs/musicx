@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { castLink, discover, lanHttp } from './cast.mjs'
 
-const VERSION = 2
+const VERSION = 3
 const DEV = process.env.MUSICX_HELPER_DEV === '1'
 const FIRST_PORT = 8621
 const LAST_PORT = 8630
@@ -98,6 +98,31 @@ async function lookup(query) {
 /** Lavori in corso o pronti: id → stato. */
 const jobs = new Map()
 
+/** Cambia lo stato di un lavoro e sveglia chi lo sta aspettando (GET /jobs/:id?since=…). */
+function update(job, changes) {
+  Object.assign(job, changes)
+  job.stamp += 1
+  for (const wake of job.waiters.splice(0)) wake()
+}
+
+const finished = (job) => job.state === 'ready' || job.state === 'error'
+
+/**
+ * Risponde quando il lavoro cambia dopo `since` (o dopo 25 secondi): la pagina non deve chiedere a
+ * intervalli, che con la finestra in secondo piano il browser rallenta fino a uno al minuto. Mezzo
+ * secondo di attesa raccoglie le righe di avanzamento che arrivano fitte.
+ */
+function changedAfter(job, since) {
+  if (job.stamp > since || finished(job)) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, 25_000)
+    job.waiters.push(() => {
+      clearTimeout(timer)
+      setTimeout(resolve, finished(job) ? 0 : 500)
+    })
+  })
+}
+
 async function download(job, request) {
   const dir = join(WORK, job.id)
   await mkdir(dir, { recursive: true })
@@ -105,7 +130,7 @@ async function download(job, request) {
   const audio = join(dir, 'audio.mp3')
 
   // 1. Audio migliore disponibile, convertito in mp3 VBR alta qualità.
-  job.state = 'download'
+  update(job, { state: 'download' })
   if (FAKE_DOWNLOAD) {
     await run('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=330:duration=6', '-c:a', 'libmp3lame', '-q:a', '2', audio])
   } else {
@@ -121,8 +146,8 @@ async function download(job, request) {
       ],
       (line) => {
         const percent = /\[download\]\s+([\d.]+)%/.exec(line)
-        if (percent) job.progress = Number(percent[1])
-        if (line.startsWith('[ExtractAudio]')) job.state = 'convert'
+        if (percent) update(job, { progress: Number(percent[1]) })
+        if (line.startsWith('[ExtractAudio]')) update(job, { state: 'convert' })
       },
     ).catch((error) => {
       if (/not a bot|Sign in to confirm/i.test(error.message) && !COOKIES) {
@@ -135,7 +160,7 @@ async function download(job, request) {
   }
 
   // 2. Copertina: quella del catalogo se c'è, altrimenti il fotogramma di YouTube ritagliato quadrato.
-  job.state = 'tag'
+  update(job, { state: 'tag' })
   let cover = null
   const coverUrl = request.cover || `https://i.ytimg.com/vi/${request.videoId}/hqdefault.jpg`
   try {
@@ -160,19 +185,26 @@ async function download(job, request) {
   args.push(out)
   await run('ffmpeg', args)
 
-  job.file = out
-  job.size = (await stat(out)).size
-  job.state = 'ready'
-  job.progress = 100
+  update(job, { file: out, size: (await stat(out)).size, state: 'ready', progress: 100 })
 }
 
 function startJob(request) {
   if (!/^[\w-]{6,20}$/.test(request.videoId ?? '')) throw new Error('Video non valido.')
-  const job = { id: randomUUID(), state: 'queued', progress: 0, error: null, file: null, size: 0, dir: null, at: Date.now() }
+  const job = {
+    id: randomUUID(),
+    state: 'queued',
+    progress: 0,
+    error: null,
+    file: null,
+    size: 0,
+    dir: null,
+    at: Date.now(),
+    stamp: 0,
+    waiters: [],
+  }
   jobs.set(job.id, job)
   download(job, request).catch((error) => {
-    job.state = 'error'
-    job.error = error.message
+    update(job, { state: 'error', error: error.message })
     log('download non riuscito', request.videoId, error.message)
   })
   return job
@@ -181,6 +213,7 @@ function startJob(request) {
 async function forgetJob(id) {
   const job = jobs.get(id)
   jobs.delete(id)
+  if (job) update(job, { state: 'error', error: 'Annullato.' })
   if (job?.dir) await rm(job.dir, { recursive: true, force: true })
 }
 
@@ -257,7 +290,8 @@ async function handle(request, response) {
     const job = match && jobs.get(match[1])
     if (match && !job) return send(response, 404, { error: 'Lavoro non trovato.' }, cors)
     if (job && request.method === 'GET' && !match[2]) {
-      return send(response, 200, { state: job.state, progress: job.progress, error: job.error, size: job.size }, cors)
+      if (url.searchParams.has('since')) await changedAfter(job, Number(url.searchParams.get('since')) || 0)
+      return send(response, 200, { state: job.state, progress: job.progress, error: job.error, size: job.size, stamp: job.stamp }, cors)
     }
     if (job && request.method === 'GET' && match[2] && job.state === 'ready') {
       response.writeHead(200, { ...cors, 'Content-Type': 'audio/mpeg', 'Content-Length': job.size })
@@ -303,10 +337,13 @@ async function main() {
   } catch {
     log('ffmpeg non trovato: brew install ffmpeg')
   }
-  await mkdir(WORK, { recursive: true })
   for (let port = FIRST_PORT; port <= LAST_PORT; port++) {
     try {
       await listen(port)
+      // I lavori stanno solo in memoria: le cartelle rimaste da un avvio precedente non servono più
+      // (solo la copia installata, una volta sicura di essere l'unica).
+      if (!DEV) await rm(WORK, { recursive: true, force: true })
+      await mkdir(WORK, { recursive: true })
       log(`musicx-helper pronto su http://127.0.0.1:${port} (yt-dlp ${versions.ytdlp ?? 'mancante'})`)
       return
     } catch (error) {

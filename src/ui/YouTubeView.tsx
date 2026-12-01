@@ -1,45 +1,38 @@
-// "Da YouTube" (solo Mac): scrivi il titolo, scegli il video, controlla artista e titolo (dal catalogo
-// di iTunes), e il brano finisce in mp3 nella cartella dell'artista su pCloud.
+// "Da YouTube" (solo Mac): scrivi il titolo, scegli il video, controlla artista, titolo (dal catalogo
+// di iTunes) e cartella, e il brano va in coda: si scarica in mp3 e finisce su pCloud da solo, mentre
+// cerchi il prossimo (src/lib/ytQueue.ts).
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { findSong } from '../lib/duplicates'
 import { folderTrail, libraryStore, searchLibrary, toQueueItem, type Library, type Track } from '../lib/library'
-import type { Step } from '../lib/move'
-import { applyLocalEvents } from '../lib/liveLibrary'
-import { createFolder, listFolder, uploadFile } from '../lib/pcloud'
-import { removeWish, wishStore, type Wish } from '../lib/wishlist'
+import { wishStore, type Wish } from '../lib/wishlist'
 import { playItems } from './play'
 import { navigate } from '../lib/router'
 import { useStore } from '../lib/store'
+import { artistFolder, findHelper, guessFromTitle, lookupSong, safeName, searchVideos, type HelperInfo, type SongInfo, type Video } from '../lib/youtube'
 import {
-  artistFolder,
-  findHelper,
-  forgetJob,
-  guessFromTitle,
-  jobFile,
-  jobStatus,
-  lookupSong,
-  safeName,
-  searchVideos,
-  startDownload,
-  type HelperInfo,
-  type JobStatus,
-  type SongInfo,
-  type Video,
-} from '../lib/youtube'
+  clearFinished,
+  destinationText,
+  enqueue,
+  fileNameFor,
+  lastFolder,
+  pendingCount,
+  rememberFolder,
+  removeQueued,
+  retryQueued,
+  ytQueueStore,
+  type Destination,
+  type QueuedSong,
+} from '../lib/ytQueue'
 import { Icon } from './icons'
 import { WishList, useWishes } from './WishlistView'
 import { chooseFolder, stepsTo } from './moveTo'
 import { Notice } from './parts'
+import { toast } from './sheets'
 import { errorText } from './text'
 
 const clock = (seconds: number | null) =>
   seconds === null ? '' : `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, '0')}`
-
-/** Dove va il brano: una cartella che c'è, o una nuova da creare. */
-type Destination = { kind: 'existing'; trail: Step[] } | { kind: 'new'; parent: Step[]; name: string }
-
-const pathText = (trail: Step[]) => trail.map((step) => step.name).join(' ▸ ')
 
 const folderPath = (library: Library, folderId: number) =>
   folderTrail(library, folderId)
@@ -80,72 +73,32 @@ function OwnedTracks({ library, tracks }: { library: Library; tracks: Track[] })
   )
 }
 
+/** La cartella dell'artista, o una nuova col suo nome. */
 function destinationFor(library: Library, artist: string): Destination {
   const existing = artistFolder(library, artist)
   if (existing !== null) return { kind: 'existing', trail: stepsTo(library, existing) }
   return { kind: 'new', parent: stepsTo(library, library.rootId), name: safeName(artist) || 'Da YouTube' }
 }
 
-type Stage =
-  | { step: 'form' }
-  | { step: 'working'; job: JobStatus | null; uploading: boolean }
-  | { step: 'done'; fileId: number; folderId: number; name: string; where: string }
-  | { step: 'failed'; message: string }
-
-const stageText = (job: JobStatus | null, uploading: boolean) => {
-  if (uploading) return 'Carico su pCloud…'
-  switch (job?.state) {
-    case 'download':
-      return `Scarico da YouTube… ${Math.round(job.progress)}%`
-    case 'convert':
-      return 'Converto in mp3…'
-    case 'tag':
-      return 'Scrivo titolo, artista e copertina…'
-    default:
-      return 'Comincio…'
-  }
+/** Da dove si parte: l'ultima cartella scelta a mano (se c'è ancora), se no quella dell'artista. */
+function firstDestination(library: Library, artist: string): { destination: Destination; remembered: boolean } {
+  const last = lastFolder()
+  if (last !== null && library.folders.has(last)) return { destination: { kind: 'existing', trail: stepsTo(library, last) }, remembered: true }
+  return { destination: destinationFor(library, artist), remembered: false }
 }
 
-/** Carica il file pronto su pCloud (creando la cartella dell'artista se serve) e lo mette nell'indice. */
-async function upload(jobId: string, info: SongInfo, destination: Destination) {
-  const data = await jobFile(jobId)
-  let folderId: number
-  let where: string
-  if (destination.kind === 'new') {
-    const parentId = destination.parent[destination.parent.length - 1].id
-    const made = await createFolder(parentId, destination.name)
-    folderId = made.folderid!
-    where = pathText([...destination.parent, { id: folderId, name: destination.name }])
-    applyLocalEvents([{ event: 'createfolder', diffid: 0, metadata: { ...made, parentfolderid: made.parentfolderid ?? parentId } }])
-  } else {
-    folderId = destination.trail[destination.trail.length - 1].id
-    where = pathText(destination.trail)
-  }
-  // Un file con lo stesso nome lo sostituirebbe: si aggiunge un numero.
-  const taken = new Set(((await listFolder(folderId)).contents ?? []).map((entry) => entry.name.toLocaleLowerCase('it')))
-  const base = safeName(`${info.artist} - ${info.title}`) || 'Da YouTube'
-  let name = `${base}.mp3`
-  for (let n = 2; taken.has(name.toLocaleLowerCase('it')); n++) name = `${base} (${n}).mp3`
-  const meta = await uploadFile(folderId, name, data)
-  applyLocalEvents([{ event: 'createfile', diffid: 0, metadata: { ...meta, parentfolderid: meta.parentfolderid ?? folderId } }])
-  void forgetJob(jobId)
-  return { fileId: meta.fileid!, folderId, name, where }
-}
+const lastStep = (destination: Destination) => (destination.kind === 'existing' ? destination.trail[destination.trail.length - 1].id : null)
 
-function Prepare(props: { video: Video; query: string; library: Library; onBack: () => void; onDone?: () => void }) {
+function Prepare(props: { video: Video; query: string; library: Library; wish: number | null; onBack: () => void; onAdded: (item: QueuedSong) => void }) {
   const { video, query, library, onBack } = props
   const guess = useMemo(() => guessFromTitle(video.title, video.channel), [video])
   const [info, setInfo] = useState<SongInfo>({ artist: guess.artist, title: guess.title })
   const [matches, setMatches] = useState<SongInfo[] | null>(null)
   const [picked, setPicked] = useState<number | null>(null)
-  const [destination, setDestination] = useState<Destination>(() => destinationFor(library, guess.artist))
-  const [chosenByHand, setChosenByHand] = useState(false)
-  const [stage, setStage] = useState<Stage>({ step: 'form' })
-  const alive = useRef(true)
-  useEffect(() => {
-    alive.current = true
-    return () => void (alive.current = false)
-  }, [])
+  const [first] = useState(() => firstDestination(library, guess.artist))
+  const [destination, setDestination] = useState<Destination>(first.destination)
+  // Scelta a mano (anche l'ultima volta): cambiando artista la cartella resta quella.
+  const [chosenByHand, setChosenByHand] = useState(first.remembered)
 
   // Il catalogo: la prima corrispondenza riempie i campi, le altre si possono scegliere.
   useEffect(() => {
@@ -178,74 +131,30 @@ function Prepare(props: { video: Video; query: string; library: Library; onBack:
     const start = destination.kind === 'existing' ? destination.trail : destination.parent
     const trail = await chooseFolder('Dove lo metto?', { start, current: null, confirm: 'Scegli' })
     if (!trail) return
+    // Si ripropone al prossimo brano.
+    rememberFolder(trail[trail.length - 1].id)
     setChosenByHand(true)
     setDestination({ kind: 'existing', trail })
   }
 
-  async function submit(event: FormEvent) {
+  function submit(event: FormEvent) {
     event.preventDefault()
     if (!info.artist.trim() || !info.title.trim()) return
-    setStage({ step: 'working', job: null, uploading: false })
-    try {
-      const id = await startDownload(video.id, { ...info, artist: info.artist.trim(), title: info.title.trim() })
-      let job: JobStatus
-      for (;;) {
-        job = await jobStatus(id)
-        if (!alive.current) return
-        if (job.state === 'ready' || job.state === 'error') break
-        setStage({ step: 'working', job, uploading: false })
-        await new Promise((resolve) => setTimeout(resolve, 700))
-      }
-      if (job.state === 'error') throw new Error(job.error ?? 'Download non riuscito.')
-      setStage({ step: 'working', job, uploading: true })
-      const result = await upload(id, info, destination)
-      // Scaricato: se veniva dalla lista "Da cercare" la voce si toglie (anche se si è già cambiata pagina).
-      props.onDone?.()
-      if (alive.current) setStage({ step: 'done', ...result })
-    } catch (error) {
-      if (alive.current) setStage({ step: 'failed', message: errorText(error) })
-    }
+    props.onAdded(enqueue(video, info, destination, props.wish))
   }
 
-  // Ce l'hai già? Stesso artista e titolo nella libreria.
+  // Ce l'hai già? Stesso artista e titolo nella libreria. O è già in coda?
   const owned = useMemo(() => findSong(library, info.artist, info.title), [library, info.artist, info.title])
-  const fileName = `${safeName(`${info.artist} - ${info.title}`) || '…'}.mp3`
-  const where =
-    destination.kind === 'existing' ? pathText(destination.trail) : `${pathText(destination.parent)} ▸ ${destination.name} (nuova cartella)`
+  const queued = useStore(ytQueueStore, (items) =>
+    items.some((item) => item.video.id === video.id && (item.state === 'waiting' || item.state === 'working')),
+  )
+  // L'artista ha già la sua cartella ma il brano va altrove (l'ultima scelta): un clic e va lì.
+  const own = useMemo(() => artistFolder(library, info.artist), [library, info.artist])
+  const suggest = own !== null && own !== lastStep(destination) ? own : null
+  const remembered = first.remembered && lastStep(destination) === lastStep(first.destination)
 
-  if (stage.step === 'done') {
-    const play = () => {
-      const library = libraryStore.get().library
-      const track = library?.tracks.get(stage.fileId)
-      if (library && track) playItems([toQueueItem(library, track)])
-    }
-    return (
-      <section className="yt-panel">
-        <h2>
-          <Icon name="check" size={20} /> Aggiunto
-        </h2>
-        <p>
-          <strong>{stage.name}</strong>
-        </p>
-        <p className="dim">in {stage.where}</p>
-        <div className="head-actions">
-          <button className="pill primary" onClick={play}>
-            <Icon name="play" size={16} /> Riproduci
-          </button>
-          <button className="pill" onClick={() => navigate({ name: 'folder', id: stage.folderId })}>
-            <Icon name="folder" size={16} /> Vai alla cartella
-          </button>
-          <button className="pill" onClick={onBack}>
-            <Icon name="search" size={16} /> Cerca un altro
-          </button>
-        </div>
-      </section>
-    )
-  }
-
-  const working = stage.step === 'working'
   return (
-    <form className="yt-panel" onSubmit={(event) => void submit(event)}>
+    <form className="yt-panel" onSubmit={submit}>
       <div className="yt-video">
         <img src={video.thumbnail} alt="" width="160" height="90" />
         <div>
@@ -265,7 +174,6 @@ function Prepare(props: { video: Video; query: string; library: Library; onBack:
               type="button"
               key={`${match.artist}-${match.title}-${index}`}
               className={`yt-match${picked === index ? ' on' : ''}`}
-              disabled={working}
               onClick={() => choose(match, index)}
             >
               {match.cover ? <img src={match.cover.replace('600x600bb', '100x100bb')} alt="" width="44" height="44" /> : <Icon name="music" />}
@@ -285,27 +193,27 @@ function Prepare(props: { video: Video; query: string; library: Library; onBack:
       <div className="yt-fields">
         <label className="field">
           <span>Artista</span>
-          <input value={info.artist} disabled={working} onChange={(event) => set('artist', event.target.value)} />
+          <input value={info.artist} onChange={(event) => set('artist', event.target.value)} />
         </label>
         <label className="field">
           <span>Titolo</span>
-          <input value={info.title} disabled={working} onChange={(event) => set('title', event.target.value)} />
+          <input value={info.title} onChange={(event) => set('title', event.target.value)} />
         </label>
         <label className="field">
           <span>Album</span>
-          <input value={info.album ?? ''} disabled={working} onChange={(event) => set('album', event.target.value)} />
+          <input value={info.album ?? ''} onChange={(event) => set('album', event.target.value)} />
         </label>
         <label className="field yt-small">
           <span>Traccia</span>
-          <input value={info.track ?? ''} inputMode="numeric" disabled={working} onChange={(event) => set('track', event.target.value)} />
+          <input value={info.track ?? ''} inputMode="numeric" onChange={(event) => set('track', event.target.value)} />
         </label>
         <label className="field yt-small">
           <span>Anno</span>
-          <input value={info.year ?? ''} inputMode="numeric" disabled={working} onChange={(event) => set('year', event.target.value)} />
+          <input value={info.year ?? ''} inputMode="numeric" onChange={(event) => set('year', event.target.value)} />
         </label>
       </div>
 
-      {owned.length > 0 && stage.step !== 'working' && (
+      {owned.length > 0 && (
         <div className="yt-owned" role="note">
           <strong>
             <Icon name="check" size={16} /> Ce l'hai già
@@ -313,32 +221,39 @@ function Prepare(props: { video: Video; query: string; library: Library; onBack:
           <OwnedTracks library={library} tracks={owned} />
         </div>
       )}
+      {queued && (
+        <p className="yt-queued" role="note">
+          <Icon name="download" size={16} /> Questo video è già in coda.
+        </p>
+      )}
 
       <div className="yt-where">
         <Icon name="folder" size={18} />
         <span>
-          <span>{where}</span>
-          <span className="dim">{fileName}</span>
+          <span>{destinationText(destination)}</span>
+          <span className="dim">
+            {fileNameFor(info)}
+            {remembered ? ' · la cartella che hai scelto l’ultima volta' : ''}
+          </span>
         </span>
-        <button type="button" className="pill small" disabled={working} onClick={() => void pickFolder()}>
+        <button type="button" className="pill small" onClick={() => void pickFolder()}>
           Cambia…
         </button>
       </div>
-
-      {working && (
-        <div className="yt-progress" role="status">
-          <span>{stageText(stage.job, stage.uploading)}</span>
-          <progress max={100} value={stage.uploading ? 100 : (stage.job?.progress ?? 0)} />
-        </div>
+      {suggest !== null && (
+        <p className="yt-suggest dim">
+          {info.artist.trim()} ha già una cartella:{' '}
+          <button type="button" className="pill small" onClick={() => setDestination({ kind: 'existing', trail: stepsTo(library, suggest) })}>
+            <Icon name="folder" size={14} /> {folderPath(library, suggest)}
+          </button>
+        </p>
       )}
-      {stage.step === 'failed' && <p className="login-notice">{stage.message}</p>}
 
       <div className="head-actions">
-        <button className="pill primary" type="submit" disabled={working || !info.artist.trim() || !info.title.trim()}>
-          <Icon name="download" size={16} />{' '}
-          {stage.step === 'failed' ? 'Riprova' : owned.length ? 'Scarica lo stesso' : 'Scarica e aggiungi'}
+        <button className="pill primary" type="submit" disabled={!info.artist.trim() || !info.title.trim()}>
+          <Icon name="download" size={16} /> {owned.length || queued ? 'Aggiungi lo stesso alla coda' : 'Aggiungi alla coda'}
         </button>
-        <button className="pill" type="button" disabled={working} onClick={onBack}>
+        <button className="pill" type="button" onClick={onBack}>
           Indietro
         </button>
       </div>
@@ -346,15 +261,135 @@ function Prepare(props: { video: Video; query: string; library: Library; onBack:
   )
 }
 
+const stepText = (item: QueuedSong) => {
+  switch (item.state) {
+    case 'waiting':
+      return `In attesa · ${destinationText(item.destination)}`
+    case 'failed':
+      return item.error ?? 'Non riuscito.'
+    case 'done':
+      return `Caricato in ${item.result?.where ?? destinationText(item.destination)}`
+  }
+  switch (item.step) {
+    case 'download':
+      return `Scarico da YouTube… ${Math.round(item.progress)}%`
+    case 'convert':
+      return 'Converto in mp3…'
+    case 'tag':
+      return 'Scrivo titolo, artista e copertina…'
+    case 'upload':
+      return 'Carico su pCloud…'
+    default:
+      return 'Comincio…'
+  }
+}
+
+function playDone(item: QueuedSong) {
+  const library = libraryStore.get().library
+  const track = item.result && library?.tracks.get(item.result.fileId)
+  if (library && track) playItems([toQueueItem(library, track)])
+  else toast('Non è ancora nella libreria: riprova tra un attimo.')
+}
+
+/** La coda dei download: va da sola, anche cambiando pagina. */
+function QueuePanel() {
+  const items = useStore(ytQueueStore)
+  if (!items.length) return null
+  const pending = pendingCount(items)
+  const done = items.filter((item) => item.state === 'done').length
+  const failed = items.filter((item) => item.state === 'failed').length
+  const summary = [pending && `${pending} da scaricare`, failed && `${failed} non riusciti`, done && `${done} caricati`].filter(Boolean).join(' · ')
+  return (
+    <section className="yt-queue" aria-label="Coda dei download">
+      <div className="yt-queue-head">
+        <h2>Coda</h2>
+        <span className="dim">{summary}</span>
+        {done > 0 && (
+          <button className="pill small" onClick={clearFinished}>
+            Togli i caricati
+          </button>
+        )}
+      </div>
+      {pending > 0 && <p className="dim">Va da sola, anche se cambi pagina: basta lasciare musicx aperto.</p>}
+      <ul className="rows">
+        {items.map((item) => (
+          <li className={`row yt-queue-row ${item.state}`} key={item.key}>
+            <div className="row-main">
+              <img className="yt-thumb" src={item.video.thumbnail} alt="" width="64" height="36" loading="lazy" />
+              <span className="row-text">
+                <span className="row-title">
+                  {item.info.artist} - {item.info.title}
+                </span>
+                <span className="row-sub">{stepText(item)}</span>
+                {item.state === 'working' && (
+                  <progress max={100} value={item.step === 'download' ? item.progress : item.step === 'queued' ? 0 : 100} />
+                )}
+              </span>
+            </div>
+            {item.state === 'done' && item.result && (
+              <>
+                <button className="icon-button" aria-label={`Riproduci ${item.info.title}`} title="Riproduci" onClick={() => playDone(item)}>
+                  <Icon name="play" />
+                </button>
+                <button
+                  className="icon-button"
+                  aria-label={`Vai alla cartella di ${item.info.title}`}
+                  title="Vai alla cartella"
+                  onClick={() => navigate({ name: 'folder', id: item.result!.folderId })}
+                >
+                  <Icon name="folder" />
+                </button>
+              </>
+            )}
+            {item.state === 'failed' && (
+              <button className="icon-button" aria-label={`Riprova ${item.info.title}`} title="Riprova" onClick={() => retryQueued(item.key)}>
+                <Icon name="refresh" />
+              </button>
+            )}
+            <button
+              className="icon-button"
+              aria-label={`Togli ${item.info.title} dalla coda`}
+              title={item.state === 'working' ? 'Ferma e togli dalla coda' : 'Togli dalla coda'}
+              onClick={() => removeQueued(item.key)}
+            >
+              <Icon name="close" />
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
+}
+
+/** Quanti brani sono ancora da scaricare, accanto a "Da YouTube" (o "!" se qualcuno non è riuscito). */
+export function YtQueueCount() {
+  const pending = useStore(ytQueueStore, pendingCount)
+  const failed = useStore(ytQueueStore, (items) => items.some((item) => item.state === 'failed'))
+  if (!pending && !failed) return null
+  return (
+    <span className={`nav-count${failed ? ' warn' : ''}`} aria-label={pending ? `${pending} da scaricare` : 'Un download non è riuscito'}>
+      {pending || '!'}
+    </span>
+  )
+}
+
 /** Le canzoni scritte (anche dal telefono) in "Da cercare": un clic e parte la ricerca. */
 function WishSection({ onPick }: { onPick: (wish: Wish) => void }) {
   const count = useStore(wishStore, (state) => state.items.length)
+  // Quelle già in coda: si vede, così non si cercano due volte.
+  const waiting = useStore(ytQueueStore, (items) =>
+    items
+      .filter((item) => item.wish !== null && item.state !== 'done')
+      .map((item) => item.wish)
+      .join(','),
+  )
+  const queued = useMemo(() => new Set(waiting ? waiting.split(',').map(Number) : []), [waiting])
   if (!count) return null
   return (
     <section className="wish-section">
       <h2>Da cercare</h2>
       <p className="dim">Scritte dal telefono o da qui: un clic e la cerco su YouTube. Scaricata, si toglie dalla lista.</p>
-      <WishList onPick={onPick} />
+      <WishList onPick={onPick} queued={queued} />
     </section>
   )
 }
@@ -420,7 +455,10 @@ export function YouTubeView() {
     <>
       <header className="view-head">
         <h1>Da YouTube</h1>
-        <p className="dim">Scrivi il titolo: il brano finisce in mp3 nella cartella dell'artista, con titolo e copertina giusti.</p>
+        <p className="dim">
+          Cerca, scegli il video e la cartella, aggiungi alla coda: si scarica da solo in mp3, con titolo e copertina giusti, mentre cerchi il
+          prossimo.
+        </p>
       </header>
       {video ? (
         <Prepare
@@ -428,8 +466,13 @@ export function YouTubeView() {
           video={video}
           query={query}
           library={library}
+          wish={wish?.id ?? null}
           onBack={() => setVideo(null)}
-          onDone={wish ? () => void removeWish(wish.id).catch(() => {}) : undefined}
+          onAdded={(item) => {
+            toast(`In coda: ${item.info.artist} - ${item.info.title}`)
+            setWish(null)
+            setVideo(null)
+          }}
         />
       ) : (
         <>
@@ -446,6 +489,7 @@ export function YouTubeView() {
               <Icon name="search" size={16} /> Cerca
             </button>
           </form>
+          <QueuePanel />
           {!results && !searching && <WishSection onPick={pickWish} />}
           {owned.length > 0 && (
             <section className="yt-owned">

@@ -85,13 +85,18 @@ cd android && ./gradlew installDebug
   secondo pCloud) e lo stesso brano in file diversi (stesso artista e titolo, per esempio un mp3 e un
   flac). Per ogni copia: ascoltarla, andare alla sua cartella, "Tieni questo, elimina gli altri" o
   "Elimina"; si eliminano nel cestino di pCloud, da dove si recuperano.
-- **Da YouTube** (solo Mac, nella barra laterale): scrivi il titolo, scegli il video, e il brano
-  diventa un mp3 nella cartella dell'artista su pCloud (quella che c'è già, cercata per nome o per i
-  tag dei brani; altrimenti una nuova in `/rob/music`), con nome `Artista - Titolo.mp3`. Artista,
-  titolo, album, numero, anno e copertina arrivano dal catalogo di iTunes e si possono correggere;
-  la cartella si può cambiare. Prima di YouTube cerca nella libreria: "Ce l'hai già" mostra i brani
-  che corrispondono, e prima di scaricare avvisa se lo stesso artista e titolo c'è già (il pulsante
-  diventa "Scarica lo stesso"). Lo fa un piccolo servizio sul Mac (`helper/youtube-helper.mjs`, solo
+- **Da YouTube** (solo Mac, nella barra laterale): scrivi il titolo, scegli il video, controlla e
+  "Aggiungi alla coda": il brano diventa un mp3 su pCloud, con nome `Artista - Titolo.mp3`, mentre
+  cerchi il prossimo. La **coda** scarica un brano alla volta e va avanti anche cambiando pagina o
+  con la finestra in secondo piano (basta che musicx resti aperto; accanto a "Da YouTube" c'è quanti
+  ne mancano); riaprendo musicx riparte da dove era. Ogni brano finito si ascolta o porta alla sua
+  cartella; uno non riuscito dice perché e ha "Riprova". La cartella: quella scelta a mano l'ultima
+  volta ("Cambia…"), che si ripropone (se l'artista ha già la sua cartella, un clic e va lì); senza
+  una scelta, la cartella dell'artista (cercata per nome o per i tag dei brani) o una nuova col suo
+  nome in `/rob/music`. Artista, titolo, album, numero, anno e copertina arrivano dal catalogo di
+  iTunes e si possono correggere. Prima di YouTube cerca nella libreria: "Ce l'hai già" mostra i
+  brani che corrispondono, e avvisa anche se lo stesso artista e titolo c'è già o se il video è già
+  in coda (il pulsante diventa "Aggiungi lo stesso alla coda"). Lo fa un piccolo servizio sul Mac (`helper/youtube-helper.mjs`, solo
   Node, yt-dlp e ffmpeg), che la pagina trova su `127.0.0.1:8621` (o le porte successive, fino alla
   8630) e che risponde solo a musicx. I termini di YouTube non permettono di scaricare: è per uso
   personale.
@@ -258,7 +263,7 @@ Ogni push su `main` pubblica `dist/` su GitHub Pages tramite `.github/workflows/
 - `src/lib/appUpdate.ts` – nell'app, la versione nuova dell'interfaccia scaricata dal sito
 - `src/lib/liveLibrary.ts` – la libreria che segue pCloud (`diff`)
 - `src/lib/duplicates.ts` – doppioni
-- `src/lib/youtube.ts`, `helper/` – "Da YouTube" e il servizio sul Mac
+- `src/lib/youtube.ts`, `src/lib/ytQueue.ts`, `helper/` – "Da YouTube", la sua coda e il servizio sul Mac
 - `src/lib/localSource.ts` – i brani da rclone sul Mac, permesso "rete locale", messaggi d'errore
 - `src/lib/native.ts` – cosa cambia dentro l'app Android (link di pCloud dal lato nativo)
 - `android/`, `capacitor.config.ts`, `assets/` – il guscio Android e le sorgenti delle sue icone

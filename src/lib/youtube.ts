@@ -18,6 +18,8 @@ export interface HelperInfo {
   cookies: string | null
   /** Sa fare da ponte verso le casse ("Trasmetti"): le versioni vecchie no. */
   cast: boolean
+  /** Dalla 3 sa rispondere quando un lavoro cambia, invece di farsi chiedere a intervalli. */
+  version: number
 }
 
 let found: HelperInfo | null = null
@@ -53,9 +55,9 @@ export const helperBase = async () => (found ?? (await findHelper()))?.base ?? n
 
 async function health(base: string): Promise<Omit<HelperInfo, 'base'>> {
   const response = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2500) })
-  const data = (await response.json()) as { app?: string } & Omit<HelperInfo, 'base'>
+  const data = (await response.json()) as { app?: string } & Partial<Omit<HelperInfo, 'base'>>
   if (data.app !== 'musicx-helper') throw new Error('non è il servizio di musicx')
-  return { ytdlp: data.ytdlp ?? null, ffmpeg: !!data.ffmpeg, cookies: data.cookies ?? null, cast: !!data.cast }
+  return { ytdlp: data.ytdlp ?? null, ffmpeg: !!data.ffmpeg, cookies: data.cookies ?? null, cast: !!data.cast, version: data.version ?? 1 }
 }
 
 async function ask<T>(path: string, init?: RequestInit): Promise<T> {
@@ -103,9 +105,23 @@ export interface JobStatus {
   progress: number
   error: string | null
   size: number
+  /** Cresce a ogni cambiamento (servizio dalla versione 3). */
+  stamp?: number
 }
 
 export const jobStatus = (id: string) => ask<JobStatus>(`/jobs/${id}`)
+
+/**
+ * Lo stato del lavoro appena cambia dopo `since` (al massimo dopo 25 secondi). Col servizio vecchio
+ * chiede a intervalli. Niente timer finché il servizio è nuovo: in secondo piano il browser li rallenta.
+ */
+export async function nextJobStatus(id: string, since: number): Promise<JobStatus> {
+  const helper = found ?? (await findHelper())
+  if (helper && helper.version >= 3) return ask<JobStatus>(`/jobs/${id}?since=${since}`)
+  if (since >= 0) await new Promise((resolve) => setTimeout(resolve, 700))
+  const status = await jobStatus(id)
+  return { ...status, stamp: since + 1 }
+}
 
 export async function jobFile(id: string): Promise<Uint8Array> {
   const helper = found ?? (await findHelper())

@@ -23,8 +23,8 @@ export function useWishes() {
   return useStore(wishStore)
 }
 
-/** Le voci della lista. Con `onPick` (sul Mac) un clic su una voce la cerca su YouTube. */
-export function WishList({ onPick }: { onPick?: (wish: Wish) => void }) {
+/** Le voci della lista. Con `onPick` (sul Mac) un clic su una voce la cerca su YouTube; `queued` sono già in coda. */
+export function WishList({ onPick, queued }: { onPick?: (wish: Wish) => void; queued?: Set<number> }) {
   const items = useStore(wishStore, (state) => state.items)
   const remove = (wish: Wish) => removeWish(wish.id).catch((error: unknown) => toast(errorText(error)))
   return (
@@ -38,6 +38,7 @@ export function WishList({ onPick }: { onPick?: (wish: Wish) => void }) {
               </span>
               <span className="row-text">
                 <span className="row-title">{wish.text}</span>
+                {queued?.has(wish.id) && <span className="row-sub">In coda: si toglie appena è scaricata</span>}
               </span>
             </button>
           ) : (

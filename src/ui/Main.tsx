@@ -29,8 +29,9 @@ import { QueueView } from './QueueView'
 import { SearchView } from './SearchView'
 import { StorageView } from './StorageView'
 import { DuplicatesView } from './DuplicatesView'
-import { YouTubeView } from './YouTubeView'
+import { YouTubeView, YtQueueCount } from './YouTubeView'
 import { youtubeHere } from '../lib/youtube'
+import { pendingCount, resetYtQueue, restoreYtQueue, ytQueueStore } from '../lib/ytQueue'
 import { offersDownloads } from './downloadActions'
 import { addTracksTo } from './actions'
 import { dragPlaylist, useDropTargets } from './drag'
@@ -48,6 +49,7 @@ async function logout() {
   resetPlaylists()
   resetStarred()
   resetTags()
+  resetYtQueue()
   await forgetSavedMusic()
   await clearLibrary()
   await endSession()
@@ -276,6 +278,7 @@ function Sidebar({ route }: { route: Route }) {
             className={section.match.includes(route.name) && route.name !== 'playlist' ? 'current' : ''}
           >
             <Icon name={section.icon} size={18} /> {section.label}
+            {section.route.name === 'youtube' && <YtQueueCount />}
           </a>
         ))}
       </nav>
@@ -328,7 +331,11 @@ export function Main() {
     restoreStarred()
     restoreTags()
     // I tag e il lavoro di importazione stanno sotto la cartella della musica: servono la libreria.
-    void initLibrary().then(() => Promise.all([runImportJob(), loadTags()]))
+    void initLibrary().then(() => {
+      // Sul Mac la coda di "Da YouTube" riparte da dove era.
+      if (youtubeHere()) restoreYtQueue()
+      return Promise.all([runImportJob(), loadTags()])
+    })
     startLiveLibrary()
     void refreshPlaylists()
     void initAudioStore().then(initDownloads)
@@ -341,6 +348,15 @@ export function Main() {
   useEffect(() => {
     document.title = title ? `▶ ${title} · musicx` : 'musicx'
   }, [title])
+
+  // Chiudendo la finestra con brani ancora da scaricare il browser chiede conferma (riaprendo, la coda riparte).
+  useEffect(() => {
+    const warn = (event: BeforeUnloadEvent) => {
+      if (pendingCount(ytQueueStore.get())) event.preventDefault()
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [])
 
   // Ogni pagina ricorda dove era arrivato lo scorrimento, così "indietro" riporta nello stesso punto.
   const content = useRef<HTMLElement>(null)
