@@ -9,7 +9,18 @@ import { wishStore, type Wish } from '../lib/wishlist'
 import { playItems } from './play'
 import { navigate } from '../lib/router'
 import { useStore } from '../lib/store'
-import { artistFolder, findHelper, guessFromTitle, lookupSong, safeName, searchVideos, type HelperInfo, type SongInfo, type Video } from '../lib/youtube'
+import {
+  findHelper,
+  guessFromTitle,
+  homeFolder,
+  lookupSong,
+  matchesVideo,
+  safeName,
+  searchVideos,
+  type HelperInfo,
+  type SongInfo,
+  type Video,
+} from '../lib/youtube'
 import {
   clearFinished,
   destinationText,
@@ -73,10 +84,10 @@ function OwnedTracks({ library, tracks }: { library: Library; tracks: Track[] })
   )
 }
 
-/** La cartella dell'artista, o una nuova col suo nome. */
-function destinationFor(library: Library, artist: string): Destination {
-  const existing = artistFolder(library, artist)
-  if (existing !== null) return { kind: 'existing', trail: stepsTo(library, existing) }
+/** Dove ha già quell'album o quell'artista, o una cartella nuova col suo nome. */
+function destinationFor(library: Library, artist: string, album?: string | null): Destination {
+  const home = homeFolder(library, artist, album)
+  if (home !== null) return { kind: 'existing', trail: stepsTo(library, home.id) }
   return { kind: 'new', parent: stepsTo(library, library.rootId), name: safeName(artist) || 'Da YouTube' }
 }
 
@@ -91,7 +102,7 @@ const lastStep = (destination: Destination) => (destination.kind === 'existing' 
 
 function Prepare(props: { video: Video; query: string; library: Library; wish: number | null; onBack: () => void; onAdded: (item: QueuedSong) => void }) {
   const { video, query, library, onBack } = props
-  const guess = useMemo(() => guessFromTitle(video.title, video.channel), [video])
+  const guess = useMemo(() => guessFromTitle(video.title, video.channel, library), [video, library])
   const [info, setInfo] = useState<SongInfo>({ artist: guess.artist, title: guess.title })
   const [matches, setMatches] = useState<SongInfo[] | null>(null)
   const [picked, setPicked] = useState<number | null>(null)
@@ -100,15 +111,18 @@ function Prepare(props: { video: Video; query: string; library: Library; wish: n
   // Scelta a mano (anche l'ultima volta): cambiando artista la cartella resta quella.
   const [chosenByHand, setChosenByHand] = useState(first.remembered)
 
-  // Il catalogo: la prima corrispondenza riempie i campi, le altre si possono scegliere.
+  // Il catalogo: una voce che è proprio il brano del video riempie i campi; se nessuna lo è, si
+  // lasciano quelli presi dal titolo e si sceglie a mano.
   useEffect(() => {
     let current = true
     lookupSong(`${guess.artist} ${guess.title}`.trim() || query)
       .catch(() => lookupSong(query))
       .then((results) => {
         if (!current) return
-        setMatches(results)
-        if (results.length) choose(results[0], 0)
+        const sure = results.filter((match) => matchesVideo(match, video))
+        const sorted = [...sure, ...results.filter((match) => !sure.includes(match))]
+        setMatches(sorted)
+        if (sure.length) choose(sorted[0], 0)
       })
       .catch(() => current && setMatches([]))
     return () => void (current = false)
@@ -118,13 +132,15 @@ function Prepare(props: { video: Video; query: string; library: Library; wish: n
   function choose(match: SongInfo, index: number | null) {
     setPicked(index)
     setInfo(match)
-    if (!chosenByHand) setDestination(destinationFor(library, match.artist))
+    if (!chosenByHand) setDestination(destinationFor(library, match.artist, match.album))
   }
 
   const set = (field: keyof SongInfo, value: string) => {
     setPicked(null)
     setInfo((current) => ({ ...current, [field]: field === 'track' ? Number.parseInt(value, 10) || null : value }))
-    if (field === 'artist' && !chosenByHand) setDestination(destinationFor(library, value))
+    if (chosenByHand) return
+    if (field === 'artist') setDestination(destinationFor(library, value, info.album))
+    if (field === 'album') setDestination(destinationFor(library, info.artist, value))
   }
 
   async function pickFolder() {
@@ -148,9 +164,10 @@ function Prepare(props: { video: Video; query: string; library: Library; wish: n
   const queued = useStore(ytQueueStore, (items) =>
     items.some((item) => item.video.id === video.id && (item.state === 'waiting' || item.state === 'working')),
   )
-  // L'artista ha già la sua cartella ma il brano va altrove (l'ultima scelta): un clic e va lì.
-  const own = useMemo(() => artistFolder(library, info.artist), [library, info.artist])
-  const suggest = own !== null && own !== lastStep(destination) ? own : null
+  // L'album o l'artista hanno già una cartella ma il brano va altrove (l'ultima scelta): un clic e va lì.
+  const home = useMemo(() => homeFolder(library, info.artist, info.album), [library, info.artist, info.album])
+  const suggest = home !== null && home.id !== lastStep(destination) ? home : null
+  const unsure = matches !== null && matches.length > 0 && !matches.some((match) => matchesVideo(match, video))
   const remembered = first.remembered && lastStep(destination) === lastStep(first.destination)
 
   return (
@@ -189,6 +206,7 @@ function Prepare(props: { video: Video; query: string; library: Library; wish: n
           ))}
         </div>
       )}
+      {unsure && <p className="dim">Nessuno di questi sembra il brano del video: sceglilo tu, o scrivi artista e titolo.</p>}
 
       <div className="yt-fields">
         <label className="field">
@@ -242,9 +260,9 @@ function Prepare(props: { video: Video; query: string; library: Library; wish: n
       </div>
       {suggest !== null && (
         <p className="yt-suggest dim">
-          {info.artist.trim()} ha già una cartella:{' '}
-          <button type="button" className="pill small" onClick={() => setDestination({ kind: 'existing', trail: stepsTo(library, suggest) })}>
-            <Icon name="folder" size={14} /> {folderPath(library, suggest)}
+          {suggest.why === 'album' ? 'Altri brani di questo album sono in:' : `${info.artist.trim()} ha già una cartella:`}{' '}
+          <button type="button" className="pill small" onClick={() => setDestination({ kind: 'existing', trail: stepsTo(library, suggest.id) })}>
+            <Icon name="folder" size={14} /> {folderPath(library, suggest.id)}
           </button>
         </p>
       )}

@@ -2,7 +2,7 @@
 // cerca su YouTube, scarica l'audio e lo converte in mp3 con tag e copertina; poi la pagina lo carica
 // su pCloud, nella cartella dell'artista.
 
-import { normalize, type Library } from './library'
+import { normalize, type Library, type Track } from './library'
 
 const FIRST_PORT = 8621
 const LAST_PORT = 8630
@@ -135,16 +135,70 @@ export const forgetJob = (id: string) => ask(`/jobs/${id}`, { method: 'DELETE' }
 
 // --- Nomi ---
 
-/** Artista e titolo dal titolo del video: "Artista - Titolo (Official Video)". */
-export function guessFromTitle(videoTitle: string, channel: string): { artist: string; title: string } {
-  const cleaned = videoTitle
-    .replace(/[([](?:[^)\]]*\b(?:official|video|audio|lyrics?|testo|visuali[sz]er|hd|hq|4k|remaster(?:ed)?|live|clip)\b[^)\]]*)[)\]]/gi, ' ')
-    .replace(/\s*\|.*$/, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-  const parts = cleaned.split(/\s+[-–—]\s+|\s*[-–—]\s*(?=[A-ZÀ-Ý])/)
-  if (parts.length >= 2) return { artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim() }
-  return { artist: channel.replace(/\s*-\s*Topic$/i, '').replace(/VEVO$/i, '').trim(), title: cleaned }
+const plain = (text: string) => normalize(text).replace(/[^a-z0-9]+/g, ' ').trim()
+
+/** Tra parentesi, cose che non sono il titolo: "(Official Video)", "[Remastered]"… */
+const BRACKET_NOISE = /[([](?:[^)\]]*\b(?:official|video|audio|lyrics?|testo|visuali[sz]er|hd|hq|4k|remaster(?:ed)?|live|clip)\b[^)\]]*)[)\]]/gi
+/** Un pezzo del titolo che descrive il video, non il brano: "DUNE Official Soundtrack", "Full Album". */
+const SEGMENT_NOISE = /\b(?:official|soundtrack|ost|full album|lyrics?|testo|video|audio|visuali[sz]er)\b/i
+const SPACED_DASH = /\s+[-–—]\s+/
+const TIGHT_DASH = /\s*[-–—]\s*(?=[A-ZÀ-Ý])/
+
+/** Ha già brani con questo artista (dal tag). */
+function knownArtist(library: Library, name: string): boolean {
+  const wanted = plain(name)
+  if (!wanted) return false
+  for (const track of library.tracks.values()) if (track.artist && plain(track.artist) === wanted) return true
+  return false
+}
+
+/**
+ * Artista e titolo dal titolo del video: "Artista - Titolo (Official Video)". Con pezzi separati da "|"
+ * ("DUNE Official Soundtrack | Herald of the Change - Hans Zimmer | WaterTower") vale quello col
+ * trattino; il nome del canale e le descrizioni del video restano fuori. Se la libreria conosce come
+ * artista la parte dopo il trattino (e non quella prima), sono al contrario: "Titolo - Compositore".
+ */
+export function guessFromTitle(videoTitle: string, channel: string, library?: Library): { artist: string; title: string } {
+  const segments = videoTitle
+    .replace(BRACKET_NOISE, ' ')
+    .split(/\s*[|｜]\s*/)
+    .map((segment) => segment.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  // "WaterTower" del canale "WaterTower Music": né artista né titolo.
+  const channelWords = `${plain(channel)} `
+  const useful = segments.filter((segment) => !(plain(segment) && channelWords.startsWith(`${plain(segment)} `)))
+  const candidates = useful.length ? useful : segments
+  const dashed = candidates.find((segment) => SPACED_DASH.test(segment)) ?? candidates.find((segment) => TIGHT_DASH.test(segment))
+  let guess: { artist: string; title: string }
+  if (dashed) {
+    // "Jay-Z - Song": il trattino con gli spazi conta prima di quello attaccato.
+    const parts = dashed.split(SPACED_DASH.test(dashed) ? SPACED_DASH : TIGHT_DASH)
+    guess = { artist: parts[0].trim(), title: parts.slice(1).join(' - ').trim() }
+  } else {
+    const artist = channel.replace(/\s*-\s*Topic$/i, '').replace(/VEVO$/i, '').trim()
+    guess = { artist, title: candidates.find((segment) => !SEGMENT_NOISE.test(segment)) ?? candidates[0] ?? videoTitle.trim() }
+  }
+  if (library && knownArtist(library, guess.title) && !knownArtist(library, guess.artist)) return { artist: guess.title, title: guess.artist }
+  return guess
+}
+
+/** Il titolo senza aggiunte: "Elettrochoc (Remastered 2011)", "Song - Live" → "elettrochoc", "song". */
+const core = (title: string) => plain(title.replace(/\s*[([][^)\]]*[)\]]/g, ' ').replace(/\s+[-–—]\s+.*$/, ''))
+const containsWords = (text: string, words: string) => words.length > 0 && ` ${text} `.includes(` ${words} `)
+
+/**
+ * Questa voce del catalogo è proprio il brano del video? Il titolo e almeno uno degli artisti devono
+ * comparire nel titolo del video o nel canale. Se no la ricerca ha trovato altro (per "DUNE Official
+ * Soundtrack" iTunes dava "1984" di Wonder Woman) e non si riempie niente da solo.
+ */
+export function matchesVideo(match: SongInfo, video: Pick<Video, 'title' | 'channel'>): boolean {
+  const text = plain(`${video.title} ${video.channel}`)
+  if (!containsWords(text, core(match.title))) return false
+  const artists = match.artist
+    .split(/\s*(?:,|&|\+|\/|\bfeat\.?|\bft\.?|\bwith\b|\bx\b)\s*/i)
+    .map(plain)
+    .filter(Boolean)
+  return artists.length === 0 || artists.some((artist) => containsWords(text, artist))
 }
 
 /** Un nome di file accettato da pCloud e dal Finder. */
@@ -155,23 +209,53 @@ export const safeName = (text: string) =>
     .trim()
     .replace(/^\.+/, '')
 
-const plain = (text: string) => normalize(text).replace(/[^a-z0-9]+/g, ' ').trim()
+export interface Home {
+  id: number
+  /** Ci sono già altri brani dello stesso album, o è la cartella dell'artista. */
+  why: 'album' | 'artist'
+}
 
 /**
- * La cartella dell'artista nella libreria, se c'è: prima una cartella che si chiama come lui (meglio
- * se appena sotto la radice), poi quella con più brani suoi (dal tag). null se non c'è.
+ * Dove sta già la sua musica: la cartella con altri brani suoi dello stesso album; se no quella che si
+ * chiama come l'artista (meglio se appena sotto la radice); se no quella con più brani suoi, ma non la
+ * cartella di un altro suo disco (per un brano di "Dune", non "Angels and Demons OST"). null se niente.
  */
-export function artistFolder(library: Library, artist: string): number | null {
+export function homeFolder(library: Library, artist: string, album?: string | null): Home | null {
   const wanted = plain(artist)
   if (!wanted) return null
+  const wantedAlbum = plain(album ?? '')
+  const mine = [...library.tracks.values()].filter((track) => track.artist && plain(track.artist) === wanted)
+
+  if (wantedAlbum) {
+    const best = mostIn(mine.filter((track) => track.album && plain(track.album) === wantedAlbum))
+    if (best !== null) return { id: best, why: 'album' }
+  }
+
   const named = [...library.folders.values()].filter((folder) => folder.id !== library.rootId && plain(folder.name) === wanted)
   if (named.length) {
-    return named.sort((a, b) => Number(b.parent === library.rootId) - Number(a.parent === library.rootId) || b.total - a.total)[0].id
+    const best = named.sort((a, b) => Number(b.parent === library.rootId) - Number(a.parent === library.rootId) || b.total - a.total)[0]
+    return { id: best.id, why: 'artist' }
   }
+
+  // La cartella di un disco solo (tutti i brani suoi con lo stesso album, un altro) non è la sua.
+  const albums = new Map<number, Set<string>>()
+  for (const track of mine) {
+    const set = albums.get(track.parent) ?? new Set<string>()
+    set.add(track.album ? plain(track.album) : '')
+    albums.set(track.parent, set)
+  }
+  const otherRecord = (folder: number) => {
+    const set = albums.get(folder)!
+    return wantedAlbum !== '' && set.size === 1 && !set.has('')
+  }
+  const best = mostIn(mine.filter((track) => !otherRecord(track.parent)))
+  return best === null ? null : { id: best, why: 'artist' }
+}
+
+/** La cartella che ha più brani tra questi. */
+function mostIn(tracks: Track[]): number | null {
   const counts = new Map<number, number>()
-  for (const track of library.tracks.values()) {
-    if (track.artist && plain(track.artist) === wanted) counts.set(track.parent, (counts.get(track.parent) ?? 0) + 1)
-  }
+  for (const track of tracks) counts.set(track.parent, (counts.get(track.parent) ?? 0) + 1)
   let best: number | null = null
   for (const [folder, count] of counts) if (best === null || count > counts.get(best)!) best = folder
   return best
