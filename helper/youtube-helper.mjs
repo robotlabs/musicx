@@ -21,7 +21,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { castLink, discover, lanHttp } from './cast.mjs'
 
-const VERSION = 3
+const VERSION = 4
 const DEV = process.env.MUSICX_HELPER_DEV === '1'
 const FIRST_PORT = 8621
 const LAST_PORT = 8630
@@ -63,18 +63,44 @@ function run(command, args, onLine) {
 
 // --- Ricerca ---
 
+/** I video di una ricerca o di una playlist (senza quelli tolti o privati). */
+const videosOf = (entries, channel = '') =>
+  (entries ?? [])
+    .filter((entry) => entry.id && /^[\w-]{11}$/.test(entry.id) && entry.title && !/^\[(?:deleted|private) video\]$/i.test(entry.title))
+    .map((entry) => ({
+      id: entry.id,
+      title: entry.title,
+      channel: entry.channel ?? entry.uploader ?? channel,
+      duration: entry.duration ?? null,
+      thumbnail: `https://i.ytimg.com/vi/${entry.id}/mqdefault.jpg`,
+    }))
+
 async function search(query) {
   const out = await run('yt-dlp', [`ytsearch12:${query}`, '--flat-playlist', '-J', '--no-warnings'])
-  const data = JSON.parse(out)
-  return (data.entries ?? [])
-    .filter((entry) => entry.id && entry.title)
+  return videosOf(JSON.parse(out).entries)
+}
+
+/** Le playlist (e gli album) che corrispondono: la ricerca di YouTube col filtro "Playlist". */
+async function searchPlaylists(query) {
+  const url = `https://www.youtube.com/results?${new URLSearchParams({ search_query: query, sp: 'EgIQAw==' })}`
+  const out = await run('yt-dlp', [url, '--flat-playlist', '-J', '--no-warnings', '--playlist-end', '10'])
+  return (JSON.parse(out).entries ?? [])
+    .filter((entry) => entry.ie_key === 'YoutubeTab' && entry.id && entry.title)
     .map((entry) => ({
       id: entry.id,
       title: entry.title,
       channel: entry.channel ?? entry.uploader ?? '',
-      duration: entry.duration ?? null,
-      thumbnail: `https://i.ytimg.com/vi/${entry.id}/mqdefault.jpg`,
+      thumbnail: entry.thumbnails?.at(-1)?.url ?? null,
     }))
+}
+
+/** Titolo e video di una playlist. */
+async function playlist(id) {
+  if (!/^[\w-]{10,64}$/.test(id)) throw new Error('Playlist non valida.')
+  const out = await run('yt-dlp', [`https://www.youtube.com/playlist?list=${id}`, '--flat-playlist', '-J', '--no-warnings'])
+  const data = JSON.parse(out)
+  const channel = data.channel ?? data.uploader ?? ''
+  return { id, title: data.title ?? '', channel, videos: videosOf(data.entries, channel) }
 }
 
 /** Titolo, artista, album, numero e copertina "giusti" dal catalogo di iTunes (gratuito, senza chiave). */
@@ -264,6 +290,12 @@ async function handle(request, response) {
   try {
     if (request.method === 'GET' && url.pathname === '/search') {
       return send(response, 200, { results: await search(url.searchParams.get('q') ?? '') }, cors)
+    }
+    if (request.method === 'GET' && url.pathname === '/playlists') {
+      return send(response, 200, { results: await searchPlaylists(url.searchParams.get('q') ?? '') }, cors)
+    }
+    if (request.method === 'GET' && url.pathname === '/playlist') {
+      return send(response, 200, await playlist(url.searchParams.get('id') ?? ''), cors)
     }
     if (request.method === 'GET' && url.pathname === '/lookup') {
       return send(response, 200, { results: await lookup(url.searchParams.get('q') ?? '') }, cors)

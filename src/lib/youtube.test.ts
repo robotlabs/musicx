@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildLibrary } from './library'
 import type { RawMeta } from './pcloud'
-import { guessFromTitle, homeFolder, matchesVideo, safeName } from './youtube'
+import { guessFromTitle, homeFolder, matchesVideo, playlistIdIn, safeName } from './youtube'
 
 describe('artista e titolo dal video', () => {
   it('"Artista - Titolo (Official Video)"', () => {
@@ -55,6 +55,25 @@ describe('voce del catalogo giusta per il video', () => {
 
   it('stesso titolo ma un altro artista: no', () => {
     expect(matchesVideo({ artist: 'Mina', title: 'Voce' }, { title: 'Madame - VOCE (Sanremo 2021)', channel: 'Madame' })).toBe(false)
+    // Neanche se l'album del singolo si chiama come il brano.
+    expect(matchesVideo({ artist: 'Mina', title: 'Voce', album: 'Voce - Single' }, { title: 'Madame - VOCE', channel: 'Madame' })).toBe(false)
+  })
+
+  it('senza artista nel video basta l\'album, anche dal titolo della playlist', () => {
+    const dream = { title: 'Dream of Arrakis | Dune OST', channel: 'Original Soundtrack' }
+    const match = { artist: 'Hans Zimmer', title: 'Dream of Arrakis', album: 'Dune (Original Motion Picture Soundtrack)' }
+    expect(matchesVideo(match, dream)).toBe(true)
+    expect(matchesVideo(match, { title: 'Dream of Arrakis', channel: 'Original Soundtrack' })).toBe(false)
+    expect(matchesVideo(match, { title: 'Dream of Arrakis', channel: 'Original Soundtrack' }, 'Dune (Soundtrack)')).toBe(true)
+  })
+})
+
+describe('link di una playlist', () => {
+  it('prende la lista dal link, non dal testo', () => {
+    expect(playlistIdIn('https://www.youtube.com/playlist?list=PLBKadB95sF44EGq9wIjIKVr_kFPyqlCHY')).toBe('PLBKadB95sF44EGq9wIjIKVr_kFPyqlCHY')
+    expect(playlistIdIn('https://youtube.com/watch?v=92UHxNergwE&list=OLAK5uy_abcdefghijk&index=2')).toBe('OLAK5uy_abcdefghijk')
+    expect(playlistIdIn('dune soundtrack list=PLBKadB95sF44EGq9wIjIKVr')).toBeNull()
+    expect(playlistIdIn('https://www.youtube.com/watch?v=92UHxNergwE')).toBeNull()
   })
 })
 

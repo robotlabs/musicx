@@ -14,6 +14,8 @@ import {
   forgetJob,
   jobFile,
   jobStatus,
+  lookupSong,
+  matchesVideo,
   nextJobStatus,
   safeName,
   startDownload,
@@ -48,6 +50,14 @@ export interface QueuedSong {
   destination: Destination
   /** La voce di "Da cercare" da cui è partita: a brano caricato si toglie. */
   wish: number | null
+  /**
+   * Da una playlist: artista e titolo per ora vengono dal titolo del video; quelli giusti (e album e
+   * copertina) si chiedono al catalogo quando tocca a lui, uno alla volta (il catalogo non vuole troppe
+   * domande di fila).
+   */
+  lookup?: boolean
+  /** Il titolo della playlist da cui viene: aiuta a riconoscere il brano nel catalogo. */
+  context?: string | null
   state: 'waiting' | 'working' | 'done' | 'failed'
   /** Il lavoro nel servizio sul Mac (resta dopo un errore di caricamento: "Riprova" non riscarica). */
   job: string | null
@@ -139,8 +149,15 @@ export function resetYtQueue() {
 }
 
 /** Mette un brano in coda; parte subito se non c'è altro da fare. */
-export function enqueue(video: Video, info: SongInfo, destination: Destination, wish: number | null = null) {
+export function enqueue(
+  video: Video,
+  info: SongInfo,
+  destination: Destination,
+  wish: number | null = null,
+  extra: Pick<QueuedSong, 'lookup' | 'context'> = {},
+) {
   const item: QueuedSong = {
+    ...extra,
     key: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     video,
     info: { ...info, artist: info.artist.trim(), title: info.title.trim() },
@@ -177,6 +194,12 @@ export function removeQueued(key: string) {
   ytQueueStore.set((items) => items.filter((entry) => entry.key !== key))
   save()
   if (item.job) void forgetJob(item.job)
+}
+
+/** Toglie dalla coda quelli che non sono ancora partiti (una playlist aggiunta per sbaglio). */
+export function removeWaiting() {
+  ytQueueStore.set((items) => items.filter((item) => item.state !== 'waiting'))
+  save()
 }
 
 /** Toglie dalla vista i brani già caricati. */
@@ -228,10 +251,16 @@ async function work(key: string) {
   if (!item) return
   patch(key, { state: 'working', step: 'queued', progress: 0, error: null })
   let job: string | null = null
+  let info = item.info
   try {
+    if (item.lookup) {
+      info = await fromCatalog(item)
+      if (!alive(key)) return
+      patch(key, { info, lookup: false })
+    }
     job = await reusable(item.job)
     if (!job) {
-      job = await startDownload(item.video.id, item.info)
+      job = await startDownload(item.video.id, info)
       if (!alive(key)) return void forgetJob(job)
       patch(key, { job })
     }
@@ -251,7 +280,7 @@ async function work(key: string) {
       throw new Error(status.error ?? 'Download non riuscito.')
     }
     patch(key, { step: 'upload', progress: 100 }, false)
-    const result = await upload(job, item.info, item.destination)
+    const result = await upload(job, info, item.destination)
     if (!alive(key)) return
     patch(key, { state: 'done', step: null, job: null, result })
     void forgetJob(job)
@@ -260,6 +289,23 @@ async function work(key: string) {
     if (leaving) return
     if (alive(key)) patch(key, { state: 'failed', step: null, job, error: message(error) })
   }
+}
+
+/**
+ * Artista, titolo, album e copertina dal catalogo, se una voce è proprio il brano del video (prima con
+ * artista e titolo, poi col titolo solo). Se no restano quelli presi dal titolo del video.
+ */
+async function fromCatalog(item: QueuedSong): Promise<SongInfo> {
+  const queries = [...new Set([`${item.info.artist} ${item.info.title}`.trim(), item.info.title.trim()])].filter(Boolean)
+  for (const query of queries) {
+    try {
+      const sure = (await lookupSong(query)).find((match) => matchesVideo(match, item.video, item.context ?? ''))
+      if (sure) return { ...sure, artist: sure.artist.trim(), title: sure.title.trim() }
+    } catch {
+      // Catalogo che non risponde: si va avanti con quelli del titolo.
+    }
+  }
+  return item.info
 }
 
 /** Carica il file pronto su pCloud (creando la cartella se serve) e lo mette nell'indice. */

@@ -3,7 +3,7 @@ import { buildLibrary, libraryStore } from './library'
 import { setTransport, type RawMeta } from './pcloud'
 import { wishStore } from './wishlist'
 import * as youtube from './youtube'
-import { enqueue, removeQueued, retryQueued, ytQueueStore, type Destination } from './ytQueue'
+import { enqueue, removeQueued, removeWaiting, retryQueued, ytQueueStore, type Destination } from './ytQueue'
 
 vi.mock('./youtube', async (importOriginal) => {
   const real = await importOriginal<typeof import('./youtube')>()
@@ -12,6 +12,7 @@ vi.mock('./youtube', async (importOriginal) => {
     findHelper: vi.fn(),
     startDownload: vi.fn(),
     nextJobStatus: vi.fn(),
+    lookupSong: vi.fn(async () => []),
     jobStatus: vi.fn(),
     jobFile: vi.fn(async () => new Uint8Array([1, 2, 3])),
     forgetJob: vi.fn(async () => {}),
@@ -135,6 +136,33 @@ describe('coda di Da YouTube', () => {
     await settled()
     expect(ytQueueStore.get()[0].state).toBe('done')
     expect(mocked.startDownload).toHaveBeenCalledTimes(1)
+  })
+
+  it('da una playlist: titolo, artista e album giusti li chiede al catalogo quando tocca a lui', async () => {
+    mocked.lookupSong.mockResolvedValue([
+      { artist: 'Hans Zimmer', title: '1984', album: 'Wonder Woman 1984 (Original Motion Picture Soundtrack)' },
+      { artist: 'Hans Zimmer', title: 'Dream of Arrakis', album: 'Dune (Original Motion Picture Soundtrack)', track: 1 },
+    ])
+    const dream = { ...video('iiiiiiiiiii'), title: 'Dream of Arrakis | Dune OST', channel: 'Original Soundtrack' }
+    const strange = { ...video('jjjjjjjjjjj'), title: 'Qualcosa che il catalogo non ha', channel: 'Original Soundtrack' }
+    enqueue(dream, { artist: 'Original Soundtrack', title: 'Dream of Arrakis' }, misc, null, { lookup: true, context: 'Dune (Soundtrack)' })
+    enqueue(strange, { artist: 'Original Soundtrack', title: 'Qualcosa che il catalogo non ha' }, misc, null, { lookup: true })
+    await settled()
+    const [first, second] = ytQueueStore.get()
+    expect(first).toMatchObject({ lookup: false, info: { artist: 'Hans Zimmer', album: 'Dune (Original Motion Picture Soundtrack)' } })
+    expect(first.result?.name).toBe('Hans Zimmer - Dream of Arrakis.mp3')
+    expect(mocked.startDownload).toHaveBeenCalledWith('iiiiiiiiiii', expect.objectContaining({ artist: 'Hans Zimmer', track: 1 }))
+    // Niente di sicuro nel catalogo: restano quelli presi dal titolo del video.
+    expect(second.result?.name).toBe('Original Soundtrack - Qualcosa che il catalogo non ha.mp3')
+  })
+
+  it('"Togli quelli in attesa" lascia quello in corso', async () => {
+    mocked.findHelper.mockResolvedValue(null)
+    enqueue(video('kkkkkkkkkkk'), { artist: 'A', title: 'B' }, misc)
+    enqueue(video('lllllllllll'), { artist: 'C', title: 'D' }, misc)
+    ytQueueStore.set((items) => items.map((item, index) => (index === 0 ? { ...item, state: 'done' } : item)))
+    removeWaiting()
+    expect(ytQueueStore.get().map((item) => item.video.id)).toEqual(['kkkkkkkkkkk'])
   })
 
   it('col servizio spento la coda aspetta invece di fallire', async () => {

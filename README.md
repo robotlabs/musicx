@@ -94,7 +94,13 @@ cd android && ./gradlew installDebug
   volta ("Cambia…"), che si ripropone (se l'artista ha già la sua cartella, un clic e va lì); senza
   una scelta, la cartella dell'artista (cercata per nome o per i tag dei brani) o una nuova col suo
   nome in `/rob/music`. Artista, titolo, album, numero, anno e copertina arrivano dal catalogo di
-  iTunes e si possono correggere. Prima di YouTube cerca nella libreria: "Ce l'hai già" mostra i
+  iTunes (solo se la voce è proprio il brano del video: titolo e artista, o album, nel titolo del
+  video) e si possono correggere. **Playlist**: i risultati si dividono in "Brani" e "Playlist" (o
+  si incolla il link di una playlist); aprendo una playlist si vedono tutti i video con la spunta
+  (tranne quelli che hai già o già in coda), "Seleziona tutti" / "Nessuno", una cartella per tutti
+  (l'ultima scelta, o una nuova col nome della playlist) e "Aggiungi N brani alla coda"; titolo,
+  album e copertina giusti li cerca la coda quando tocca a ciascuno. "Togli quelli in attesa"
+  svuota la coda di quelli non ancora partiti. Prima di YouTube cerca nella libreria: "Ce l'hai già" mostra i
   brani che corrispondono, e avvisa anche se lo stesso artista e titolo c'è già o se il video è già
   in coda (il pulsante diventa "Aggiungi lo stesso alla coda"). Lo fa un piccolo servizio sul Mac (`helper/youtube-helper.mjs`, solo
   Node, yt-dlp e ffmpeg), che la pagina trova su `127.0.0.1:8621` (o le porte successive, fino alla

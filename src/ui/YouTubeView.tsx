@@ -2,9 +2,10 @@
 // di iTunes) e cartella, e il brano va in coda: si scarica in mp3 e finisce su pCloud da solo, mentre
 // cerchi il prossimo (src/lib/ytQueue.ts).
 
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { findSong } from '../lib/duplicates'
-import { folderTrail, libraryStore, searchLibrary, toQueueItem, type Library, type Track } from '../lib/library'
+import { folderTrail, libraryStore, normalize, searchLibrary, toQueueItem, type Library, type Track } from '../lib/library'
+import type { Step } from '../lib/move'
 import { wishStore, type Wish } from '../lib/wishlist'
 import { playItems } from './play'
 import { navigate } from '../lib/router'
@@ -15,9 +16,14 @@ import {
   homeFolder,
   lookupSong,
   matchesVideo,
+  playlistIdIn,
+  playlistsHere,
+  playlistVideos,
   safeName,
+  searchPlaylists,
   searchVideos,
   type HelperInfo,
+  type Playlist,
   type SongInfo,
   type Video,
 } from '../lib/youtube'
@@ -30,6 +36,7 @@ import {
   pendingCount,
   rememberFolder,
   removeQueued,
+  removeWaiting,
   retryQueued,
   ytQueueStore,
   type Destination,
@@ -279,6 +286,201 @@ function Prepare(props: { video: Video; query: string; library: Library; wish: n
   )
 }
 
+/** Ce l'hai già? Se l'artista viene dal canale ("Original Soundtrack") e non dal titolo, basta il titolo. */
+function ownedFor(library: Library, video: Video, guess: { artist: string; title: string }): Track[] {
+  const found = findSong(library, guess.artist, guess.title)
+  if (found.length || normalize(video.title).includes(normalize(guess.artist))) return found
+  return findSong(library, '', guess.title)
+}
+
+/** Il nome per una cartella nuova: "DUNE Complete Collection - Official Soundtrack Playlist | …" → "DUNE Complete Collection". */
+const folderNameFor = (title: string) =>
+  safeName(
+    title
+      .split(/\s*[|｜]\s*/)[0]
+      .replace(/\s*[-–—]?\s*\b(?:official\s+)?(?:soundtrack\s+)?playlist\s*$/i, '')
+      .trim(),
+  ) || 'Playlist'
+
+interface PickRow {
+  video: Video
+  guess: { artist: string; title: string }
+  owned: Track[]
+}
+
+/**
+ * Una playlist: tutti i video con la spunta (tranne quelli che hai già o già in coda), una cartella per
+ * tutti, e in coda. Titolo, album e copertina giusti li cerca la coda quando tocca a ciascuno.
+ */
+function PlaylistPick(props: { playlist: Playlist; library: Library; onBack: () => void; onAdded: (count: number) => void }) {
+  const { playlist, library, onBack } = props
+  const [title, setTitle] = useState(playlist.title)
+  const [channel, setChannel] = useState(playlist.channel)
+  const [rows, setRows] = useState<PickRow[] | null>(null)
+  const [problem, setProblem] = useState<string | null>(null)
+  const [chosen, setChosen] = useState<Set<string>>(new Set())
+  // Dove: l'ultima cartella scelta (se c'è ancora), dentro la quale si può fare una cartella nuova.
+  const [remembered] = useState(() => {
+    const last = lastFolder()
+    return last !== null && library.folders.has(last) ? last : null
+  })
+  const [base, setBase] = useState<Step[]>(() => stepsTo(library, remembered ?? library.rootId))
+  const [makeNew, setMakeNew] = useState(remembered === null)
+  const [newName, setNewName] = useState(() => (playlist.title ? folderNameFor(playlist.title) : ''))
+  const queued = useStore(ytQueueStore, (items) =>
+    items
+      .filter((item) => item.state === 'waiting' || item.state === 'working')
+      .map((item) => item.video.id)
+      .join(','),
+  )
+  const inQueue = useMemo(() => new Set(queued.split(',')), [queued])
+
+  useEffect(() => {
+    let current = true
+    playlistVideos(playlist.id)
+      .then((found) => {
+        if (!current) return
+        const seen = new Set<string>()
+        const list = found.videos
+          .filter((video) => !seen.has(video.id) && seen.add(video.id))
+          .map((video) => {
+            const guess = guessFromTitle(video.title, video.channel, library)
+            return { video, guess, owned: ownedFor(library, video, guess) }
+          })
+        setTitle(found.title || playlist.title)
+        setChannel(found.channel || playlist.channel)
+        setNewName((name) => name || folderNameFor(found.title))
+        setRows(list)
+        setChosen(new Set(list.filter((row) => !row.owned.length && !inQueue.has(row.video.id)).map((row) => row.video.id)))
+      })
+      .catch((error) => current && setProblem(errorText(error)))
+    return () => void (current = false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playlist.id])
+
+  const name = safeName(newName)
+  const destination: Destination = makeNew ? { kind: 'new', parent: base, name } : { kind: 'existing', trail: base }
+
+  function toggle(id: string) {
+    setChosen((current) => {
+      const next = new Set(current)
+      if (!next.delete(id)) next.add(id)
+      return next
+    })
+  }
+
+  async function pickFolder() {
+    const trail = await chooseFolder(makeNew ? 'Dove faccio la cartella nuova?' : 'Dove li metto?', { start: base, current: null, confirm: 'Scegli' })
+    if (!trail) return
+    rememberFolder(trail[trail.length - 1].id)
+    setBase(trail)
+  }
+
+  function submit(event: FormEvent) {
+    event.preventDefault()
+    const picked = (rows ?? []).filter((row) => chosen.has(row.video.id))
+    if (!picked.length || (makeNew && !name)) return
+    for (const row of picked) enqueue(row.video, row.guess, destination, null, { lookup: true, context: title })
+    props.onAdded(picked.length)
+  }
+
+  const count = chosen.size
+  return (
+    <form className="yt-panel" onSubmit={submit}>
+      <div className="yt-video">
+        {(playlist.thumbnail ?? rows?.[0]?.video.thumbnail) && <img src={playlist.thumbnail ?? rows![0].video.thumbnail} alt="" width="160" height="90" />}
+        <div>
+          <strong>{title || 'Playlist'}</strong>
+          <p className="dim">
+            {[channel, rows ? `${rows.length} video` : null].filter(Boolean).join(' · ')}
+          </p>
+        </div>
+      </div>
+      {problem && <p className="login-notice">{problem}</p>}
+      {!rows && !problem && <p className="dim">Leggo la playlist…</p>}
+      {rows && rows.length === 0 && <p className="dim">Questa playlist non ha video che si possono scaricare.</p>}
+      {rows && rows.length > 0 && (
+        <>
+          <div className="yt-pick-head">
+            <span>
+              {count} di {rows.length} scelti
+            </span>
+            <button type="button" className="pill small" onClick={() => setChosen(new Set(rows.map((row) => row.video.id)))}>
+              Seleziona tutti
+            </button>
+            <button type="button" className="pill small" onClick={() => setChosen(new Set())}>
+              Nessuno
+            </button>
+          </div>
+          <ul className="rows yt-pick">
+            {rows.map((row) => (
+              <li className="row" key={row.video.id}>
+                <label className="row-main">
+                  <input type="checkbox" checked={chosen.has(row.video.id)} onChange={() => toggle(row.video.id)} />
+                  <img className="yt-thumb" src={row.video.thumbnail} alt="" width="64" height="36" loading="lazy" />
+                  <span className="row-text">
+                    <span className="row-title">{row.video.title}</span>
+                    <span className="row-sub">
+                      {[
+                        row.video.duration ? clock(row.video.duration) : null,
+                        inQueue.has(row.video.id) ? 'già in coda' : null,
+                        row.owned.length ? `ce l'hai già in ${folderPath(library, row.owned[0].parent)}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </span>
+                  </span>
+                </label>
+              </li>
+            ))}
+          </ul>
+          <p className="dim">Titolo, artista, album e copertina giusti li cerco nel catalogo quando tocca a ciascuno.</p>
+
+          <div className="yt-where">
+            <Icon name="folder" size={18} />
+            <span>
+              <span>{destinationText(destination)}</span>
+              <span className="dim">
+                Tutti nella stessa cartella
+                {remembered !== null && base[base.length - 1].id === remembered
+                  ? makeNew
+                    ? ', dentro quella che hai scelto l’ultima volta'
+                    : ': quella che hai scelto l’ultima volta'
+                  : ''}
+              </span>
+            </span>
+            <button type="button" className="pill small" onClick={() => void pickFolder()}>
+              Cambia…
+            </button>
+          </div>
+          <div className="yt-newfolder">
+            <label>
+              <input type="checkbox" checked={makeNew} onChange={(event) => setMakeNew(event.target.checked)} /> In una cartella nuova:
+            </label>
+            <input value={newName} aria-label="Nome della cartella nuova" disabled={!makeNew} onChange={(event) => setNewName(event.target.value)} />
+          </div>
+
+          <div className="head-actions">
+            <button className="pill primary" type="submit" disabled={!count || (makeNew && !name)}>
+              <Icon name="download" size={16} /> {count === 1 ? 'Aggiungi 1 brano alla coda' : `Aggiungi ${count} brani alla coda`}
+            </button>
+            <button className="pill" type="button" onClick={onBack}>
+              Indietro
+            </button>
+          </div>
+        </>
+      )}
+      {(!rows || rows.length === 0) && (
+        <div className="head-actions">
+          <button className="pill" type="button" onClick={onBack}>
+            Indietro
+          </button>
+        </div>
+      )}
+    </form>
+  )
+}
+
 const stepText = (item: QueuedSong) => {
   switch (item.state) {
     case 'waiting':
@@ -316,12 +518,18 @@ function QueuePanel() {
   const pending = pendingCount(items)
   const done = items.filter((item) => item.state === 'done').length
   const failed = items.filter((item) => item.state === 'failed').length
+  const waiting = items.filter((item) => item.state === 'waiting').length
   const summary = [pending && `${pending} da scaricare`, failed && `${failed} non riusciti`, done && `${done} caricati`].filter(Boolean).join(' · ')
   return (
     <section className="yt-queue" aria-label="Coda dei download">
       <div className="yt-queue-head">
         <h2>Coda</h2>
         <span className="dim">{summary}</span>
+        {waiting > 1 && (
+          <button className="pill small" onClick={removeWaiting}>
+            Togli quelli in attesa
+          </button>
+        )}
         {done > 0 && (
           <button className="pill small" onClick={clearFinished}>
             Togli i caricati
@@ -335,9 +543,7 @@ function QueuePanel() {
             <div className="row-main">
               <img className="yt-thumb" src={item.video.thumbnail} alt="" width="64" height="36" loading="lazy" />
               <span className="row-text">
-                <span className="row-title">
-                  {item.info.artist} - {item.info.title}
-                </span>
+                <span className="row-title">{item.lookup ? item.video.title : `${item.info.artist} - ${item.info.title}`}</span>
                 <span className="row-sub">{stepText(item)}</span>
                 {item.state === 'working' && (
                   <progress max={100} value={item.step === 'download' ? item.progress : item.step === 'queued' ? 0 : 100} />
@@ -421,6 +627,12 @@ export function YouTubeView() {
   const [searching, setSearching] = useState(false)
   const [problem, setProblem] = useState<string | null>(null)
   const [video, setVideo] = useState<Video | null>(null)
+  // Le playlist trovate (null: le sto cercando), quale lista si vede, e quella aperta.
+  const [playlists, setPlaylists] = useState<Playlist[] | null>(null)
+  const [tab, setTab] = useState<'songs' | 'playlists'>('songs')
+  const [list, setList] = useState<Playlist | null>(null)
+  const latest = useRef(0)
+  const lists = helper ? playlistsHere(helper) : false
 
   useEffect(() => {
     void findHelper().then(setHelper)
@@ -443,17 +655,30 @@ export function YouTubeView() {
 
   async function runSearch(text: string) {
     if (!text) return
+    setVideo(null)
+    setList(null)
+    // Il link di una playlist incollato: si apre e basta.
+    const linked = lists ? playlistIdIn(text) : null
+    if (linked) return setList({ id: linked, title: '', channel: '', thumbnail: null })
+    const id = ++latest.current
     setSearching(true)
     setProblem(null)
-    setVideo(null)
     // Prima la libreria: se c'è già, si vede subito senza aspettare YouTube.
     setOwned(library ? searchLibrary(library, text, 5).tracks : [])
+    // Le playlist intanto, senza far aspettare i brani.
+    setPlaylists(null)
+    if (lists) {
+      searchPlaylists(text)
+        .then((found) => id === latest.current && setPlaylists(found))
+        .catch(() => id === latest.current && setPlaylists([]))
+    }
     try {
-      setResults(await searchVideos(text))
+      const found = await searchVideos(text)
+      if (id === latest.current) setResults(found)
     } catch (error) {
-      setProblem(errorText(error))
+      if (id === latest.current) setProblem(errorText(error))
     } finally {
-      setSearching(false)
+      if (id === latest.current) setSearching(false)
     }
   }
 
@@ -492,13 +717,24 @@ export function YouTubeView() {
             setVideo(null)
           }}
         />
+      ) : list ? (
+        <PlaylistPick
+          key={list.id}
+          playlist={list}
+          library={library}
+          onBack={() => setList(null)}
+          onAdded={(count) => {
+            toast(count === 1 ? 'In coda: 1 brano' : `In coda: ${count} brani`)
+            setList(null)
+          }}
+        />
       ) : (
         <>
           <form className="yt-search" onSubmit={(event) => void search(event)}>
             <input
               type="search"
               value={query}
-              placeholder="Titolo della canzone (e artista)"
+              placeholder={lists ? 'Titolo della canzone, dell’album o link di una playlist' : 'Titolo della canzone (e artista)'}
               aria-label="Cerca su YouTube"
               autoFocus
               onChange={(event) => setQuery(event.target.value)}
@@ -519,8 +755,50 @@ export function YouTubeView() {
           )}
           {searching && <Notice loading title="Cerco su YouTube…" />}
           {problem && <p className="login-notice">{problem}</p>}
-          {!searching && results && results.length === 0 && <Notice title="Niente trovato" body="Prova con altre parole." />}
-          {!searching && results && results.length > 0 && (
+          {!searching && results && lists && (
+            <div className="chips yt-tabs" role="group" aria-label="Cosa mostrare">
+              <button type="button" className={`chip${tab === 'songs' ? ' on' : ''}`} aria-pressed={tab === 'songs'} onClick={() => setTab('songs')}>
+                Brani · {results.length}
+              </button>
+              <button
+                type="button"
+                className={`chip${tab === 'playlists' ? ' on' : ''}`}
+                aria-pressed={tab === 'playlists'}
+                onClick={() => setTab('playlists')}
+              >
+                Playlist · {playlists === null ? '…' : playlists.length}
+              </button>
+            </div>
+          )}
+          {!searching && results && lists && tab === 'playlists' && (
+            <>
+              {playlists === null && <Notice loading title="Cerco le playlist…" />}
+              {playlists && playlists.length === 0 && <Notice title="Nessuna playlist" body="Prova con altre parole, o incolla il link di una playlist." />}
+              {playlists && playlists.length > 0 && (
+                <ul className="rows yt-results">
+                  {playlists.map((found) => (
+                    <li className="row" key={found.id}>
+                      <button className="row-main" onClick={() => setList(found)}>
+                        {found.thumbnail ? (
+                          <img className="yt-thumb" src={found.thumbnail} alt="" width="96" height="54" loading="lazy" />
+                        ) : (
+                          <span className="yt-thumb" />
+                        )}
+                        <span className="row-text">
+                          <span className="row-title">{found.title}</span>
+                          <span className="row-sub">{found.channel ? `Playlist · ${found.channel}` : 'Playlist'}</span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+          {!searching && results && results.length === 0 && (!lists || tab === 'songs') && (
+            <Notice title="Niente trovato" body="Prova con altre parole." />
+          )}
+          {!searching && results && results.length > 0 && (!lists || tab === 'songs') && (
             <ul className="rows yt-results">
               {results.map((result) => (
                 <li className="row" key={result.id}>

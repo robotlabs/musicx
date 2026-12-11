@@ -88,6 +88,35 @@ export interface SongInfo {
 
 export const searchVideos = async (query: string) => (await ask<{ results: Video[] }>(`/search?q=${encodeURIComponent(query)}`)).results
 
+/** Una playlist trovata cercando (anche un album intero). */
+export interface Playlist {
+  id: string
+  title: string
+  channel: string
+  thumbnail: string | null
+}
+
+export interface PlaylistVideos extends Playlist {
+  videos: Video[]
+}
+
+/** Le playlist ci sono dal servizio versione 4. */
+export const playlistsHere = (helper: HelperInfo) => helper.version >= 4
+
+export const searchPlaylists = async (query: string) =>
+  (await ask<{ results: Playlist[] }>(`/playlists?q=${encodeURIComponent(query)}`)).results
+
+export const playlistVideos = async (id: string): Promise<PlaylistVideos> => ({
+  thumbnail: null,
+  ...(await ask<Omit<PlaylistVideos, 'thumbnail'>>(`/playlist?id=${encodeURIComponent(id)}`)),
+})
+
+/** L'id della playlist in un link incollato ("…/playlist?list=PL…", "…watch?v=…&list=…"). */
+export function playlistIdIn(text: string): string | null {
+  if (!/^https?:\/\//i.test(text.trim())) return null
+  return /[?&]list=([\w-]{10,64})/.exec(text)?.[1] ?? null
+}
+
 /** Artista, titolo, album, numero e copertina "giusti" dal catalogo di iTunes. */
 export const lookupSong = async (query: string) => (await ask<{ results: SongInfo[] }>(`/lookup?q=${encodeURIComponent(query)}`)).results
 
@@ -187,18 +216,24 @@ const core = (title: string) => plain(title.replace(/\s*[([][^)\]]*[)\]]/g, ' ')
 const containsWords = (text: string, words: string) => words.length > 0 && ` ${text} `.includes(` ${words} `)
 
 /**
- * Questa voce del catalogo è proprio il brano del video? Il titolo e almeno uno degli artisti devono
- * comparire nel titolo del video o nel canale. Se no la ricerca ha trovato altro (per "DUNE Official
- * Soundtrack" iTunes dava "1984" di Wonder Woman) e non si riempie niente da solo.
+ * Questa voce del catalogo è proprio il brano del video? Il titolo deve comparire nel titolo del video
+ * (o nel canale), e così almeno uno degli artisti o l'album, anche solo nel titolo della playlist da cui
+ * viene (`context`): "Dream of Arrakis | Dune OST" del canale "Original Soundtrack" non nomina Hans
+ * Zimmer, ma "Dune" sì. Se no la ricerca ha trovato altro (per "DUNE Official Soundtrack" iTunes dava
+ * "1984" di Wonder Woman) e non si riempie niente da solo.
  */
-export function matchesVideo(match: SongInfo, video: Pick<Video, 'title' | 'channel'>): boolean {
-  const text = plain(`${video.title} ${video.channel}`)
-  if (!containsWords(text, core(match.title))) return false
+export function matchesVideo(match: SongInfo, video: Pick<Video, 'title' | 'channel'>, context = ''): boolean {
+  const title = core(match.title)
+  if (!containsWords(plain(`${video.title} ${video.channel}`), title)) return false
+  const text = plain(`${video.title} ${video.channel} ${context}`)
   const artists = match.artist
     .split(/\s*(?:,|&|\+|\/|\bfeat\.?|\bft\.?|\bwith\b|\bx\b)\s*/i)
     .map(plain)
     .filter(Boolean)
-  return artists.length === 0 || artists.some((artist) => containsWords(text, artist))
+  if (artists.length === 0 || artists.some((artist) => containsWords(text, artist))) return true
+  // L'album di un singolo si chiama come il brano: lì non dice niente di più.
+  const album = core(match.album ?? '')
+  return album !== title && containsWords(text, album)
 }
 
 /** Un nome di file accettato da pCloud e dal Finder. */

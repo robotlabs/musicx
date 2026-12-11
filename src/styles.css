@@ -2012,3 +2012,73 @@ code.block {
   border-radius: 10px;
   background: var(--bg);
 }
+
+/* Da YouTube: brani o playlist, e la lista di una playlist con le spunte. */
+.yt-tabs {
+  margin: 4px 0 8px;
+}
+
+.yt-panel input[type='checkbox'] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+.yt-pick-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.yt-pick-head > span {
+  margin-right: auto;
+  font-weight: 600;
+}
+
+.yt-pick {
+  max-height: 55vh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.yt-pick .row {
+  --row-h: 56px;
+}
+
+.yt-pick .row-main {
+  cursor: pointer;
+  padding: 0 10px;
+}
+
+.yt-pick .yt-thumb {
+  width: 64px;
+  height: 36px;
+  border-radius: 6px;
+}
+
+.yt-newfolder {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: -6px;
+}
+
+.yt-newfolder label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.yt-newfolder input:not([type='checkbox']) {
+  flex: 1;
+  min-width: 180px;
+}
+
+.yt-newfolder input:disabled {
+  opacity: 0.5;
+}
